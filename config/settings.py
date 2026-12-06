@@ -79,6 +79,9 @@ REST_FRAMEWORK = {
 OSRM_BASE_URL = os.getenv("OSRM_BASE_URL", "https://router.project-osrm.org")
 OPEN_METEO_URL = os.getenv("OPEN_METEO_URL", "https://api.open-meteo.com/v1/forecast")
 NOMINATIM_URL = os.getenv("NOMINATIM_URL", "https://nominatim.openstreetmap.org/search")
+NOMINATIM_REVERSE_URL = os.getenv(
+    "NOMINATIM_REVERSE_URL", "https://nominatim.openstreetmap.org/reverse"
+)
 # Nominatim's usage policy requires an identifying User-Agent.
 HTTP_USER_AGENT = os.getenv(
     "HTTP_USER_AGENT", "weather-truck-routing/1.0 (set HTTP_USER_AGENT in config.env)"

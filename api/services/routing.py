@@ -78,6 +78,25 @@ def _osrm(points, alternatives: bool) -> list[RawRoute]:
     ]
 
 
+def snap_to_road(lng: float, lat: float) -> tuple[float, float]:
+    """Nearest drivable road point to (lng, lat); falls back to the input if OSRM can't say."""
+    url = f"{settings.OSRM_BASE_URL}/nearest/v1/driving/{lng:.6f},{lat:.6f}"
+    try:
+        resp = requests.get(
+            url,
+            params={"number": 1},
+            headers={"User-Agent": settings.HTTP_USER_AGENT},
+            timeout=15,
+        )
+        data = resp.json()
+        if data.get("code") == "Ok":
+            snapped = data["waypoints"][0]["location"]
+            return snapped[0], snapped[1]
+    except (requests.RequestException, ValueError, KeyError, IndexError):
+        pass
+    return lng, lat  # routing snaps its endpoints anyway
+
+
 def _sample(route: RawRoute, step_mi: float):
     cum = scale_to(cumulative_miles(route.coords), route.distance_mi)
     n = max(2, int(route.distance_mi // step_mi) + 1)

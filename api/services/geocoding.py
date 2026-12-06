@@ -7,7 +7,8 @@ import requests
 from django.conf import settings
 from django.core.cache import cache
 
-from api.errors import GeocodingError, UpstreamError
+from api.errors import GeocodingError, OutsideSupportedAreaError, UpstreamError
+from api.services.routing import snap_to_road
 
 _COORDS = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 CACHE_SECONDS = 24 * 3600
@@ -57,14 +58,60 @@ def _search(query: str, limit: int) -> list[Place]:
     return places
 
 
+def reverse_geocode(lat: float, lng: float, snap: bool = True) -> Place:
+    """
+    Name the place at (lat, lng) and make sure it is inside a supported country.
+
+    The country is checked on the point as given. With `snap` the returned
+    coordinates are moved to the nearest drivable road, so the marker and the
+    route start agree. Raises OutsideSupportedAreaError outside GEOCODE_COUNTRIES.
+    """
+    if not (-90 <= lat <= 90 and -180 <= lng <= 180):
+        raise GeocodingError(f"Invalid coordinates: {lat}, {lng}")
+
+    key = f"revgeo:{int(snap)}:{lat:.4f}:{lng:.4f}"
+    cached = cache.get(key)
+    if cached is not None:
+        return cached
+    try:
+        resp = requests.get(
+            settings.NOMINATIM_REVERSE_URL,
+            params={
+                "lat": lat,
+                "lon": lng,
+                "format": "jsonv2",
+                "zoom": 10,  # city level: short, readable labels
+                "addressdetails": 1,
+            },
+            headers={"User-Agent": settings.HTTP_USER_AGENT},
+            timeout=15,
+        )
+        resp.raise_for_status()
+        data = resp.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise UpstreamError(f"Geocoding service unavailable: {exc}") from exc
+
+    if "error" in data:  # open sea, uninhabited areas...
+        raise GeocodingError("No place found at that location.")
+
+    country = (data.get("address") or {}).get("country_code", "").lower()
+    allowed = {c.strip().lower() for c in settings.GEOCODE_COUNTRIES.split(",") if c.strip()}
+    if country not in allowed:
+        raise OutsideSupportedAreaError(
+            "This first version only supports locations inside the United States."
+        )
+
+    point_lng, point_lat = snap_to_road(lng, lat) if snap else (lng, lat)
+    place = Place(label=data["display_name"], lat=point_lat, lng=point_lng)
+    cache.set(key, place, CACHE_SECONDS)
+    return place
+
+
 def geocode(query: str) -> Place:
     """Resolve free text (or a literal "lat,lng") to a single place."""
     m = _COORDS.match(query)
     if m:
-        lat, lng = float(m.group(1)), float(m.group(2))
-        if not (-90 <= lat <= 90 and -180 <= lng <= 180):
-            raise GeocodingError(f"Invalid coordinates: {query!r}")
-        return Place(label=f"{lat:.4f}, {lng:.4f}", lat=lat, lng=lng)
+        return reverse_geocode(float(m.group(1)), float(m.group(2)), snap=False)
     places = _search(query, 1)
     if not places:
         raise GeocodingError(f"Could not find a location for {query!r}.")
