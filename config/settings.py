@@ -5,6 +5,7 @@ development they are read from `backend/config.env` (see config.env.example).
 import os
 from pathlib import Path
 
+from corsheaders.defaults import default_headers
 from dotenv import load_dotenv
 from django.core.exceptions import ImproperlyConfigured
 
@@ -63,6 +64,8 @@ CORS_ALLOWED_ORIGINS = env_list(
     "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 )
 CORS_ALLOWED_ORIGIN_REGEXES = env_list("CORS_ALLOWED_ORIGIN_REGEXES")  # e.g. Vercel previews
+# ngrok's free tier shows an interstitial page to browser requests unless this header is sent.
+CORS_ALLOW_HEADERS = [*default_headers, "ngrok-skip-browser-warning"]
 
 # ---- DRF ----
 REST_FRAMEWORK = {
