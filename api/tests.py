@@ -1,13 +1,14 @@
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+from django.core.cache import cache
 from django.test import SimpleTestCase
 from django.utils import timezone as dj_timezone
 from rest_framework.test import APIClient
 
-from api.errors import RoutingError
+from api.errors import GeocodingError, OutsideSupportedAreaError, RoutingError
 from api.services import geo
-from api.services.geocoding import Place
+from api.services.geocoding import Place, geocode, reverse_geocode
 from api.services.planner import checkpoint_miles, plan_trip
 from api.services.risk import assess, rain_level, snow_level, wind_level
 from api.services.routing import RawRoute
@@ -253,3 +254,89 @@ class ApiTests(SimpleTestCase):
         resp = APIClient().post("/api/routes/", self._payload(departure=far), format="json")
         self.assertEqual(resp.status_code, 400)
         self.assertIn("departure", resp.json())
+
+def _json_response(payload):
+    resp = Mock()
+    resp.json.return_value = payload
+    resp.raise_for_status.return_value = None
+    return resp
+
+
+def _fake_http(nominatim, osrm=None):
+    """requests.get stand-in: Nominatim reverse and OSRM nearest answer with the given payloads."""
+    calls = []
+
+    def fake_get(url, **kwargs):
+        calls.append(url)
+        if "reverse" in url:
+            return _json_response(nominatim)
+        return _json_response(osrm or {"code": "NoSegment"})
+
+    fake_get.calls = calls
+    return fake_get
+
+
+US_AMARILLO = {
+    "display_name": "Amarillo, Potter County, Texas, United States",
+    "address": {"country_code": "us"},
+}
+
+
+class ReverseGeocodeTests(SimpleTestCase):
+    def setUp(self):
+        cache.clear()
+
+    def test_click_is_snapped_to_the_nearest_road(self):
+        osrm = {"code": "Ok", "waypoints": [{"location": [-101.8301, 35.2201]}]}
+        with patch("requests.get", side_effect=_fake_http(US_AMARILLO, osrm)):
+            place = reverse_geocode(35.22, -101.83)
+        self.assertEqual(place.label, US_AMARILLO["display_name"])
+        self.assertEqual((place.lat, place.lng), (35.2201, -101.8301))
+
+    def test_keeps_the_click_when_snapping_fails(self):
+        with patch("requests.get", side_effect=_fake_http(US_AMARILLO)):
+            place = reverse_geocode(35.22, -101.83)
+        self.assertEqual((place.lat, place.lng), (35.22, -101.83))
+
+    def test_outside_the_us_is_rejected(self):
+        canada = {"display_name": "Calgary, Alberta, Canada", "address": {"country_code": "ca"}}
+        with patch("requests.get", side_effect=_fake_http(canada)):
+            with self.assertRaises(OutsideSupportedAreaError):
+                reverse_geocode(51.05, -114.07)
+
+    def test_unknown_place_is_a_geocoding_error(self):
+        with patch("requests.get", side_effect=_fake_http({"error": "Unable to geocode"})):
+            with self.assertRaises(GeocodingError):
+                reverse_geocode(0.0, -30.0)
+
+    def test_literal_coordinates_are_checked_but_not_snapped(self):
+        fake = _fake_http(US_AMARILLO, {"code": "Ok", "waypoints": [{"location": [0, 0]}]})
+        with patch("requests.get", side_effect=fake):
+            place = geocode("35.22,-101.83")
+        self.assertEqual((place.lat, place.lng), (35.22, -101.83))
+        self.assertEqual(len(fake.calls), 1)  # reverse lookup only, no OSRM nearest call
+
+    def test_results_are_cached(self):
+        fake = _fake_http(US_AMARILLO)
+        with patch("requests.get", side_effect=fake):
+            reverse_geocode(35.22, -101.83)
+            reverse_geocode(35.22, -101.83)
+        self.assertEqual(len(fake.calls), 2)  # one reverse + one nearest, then served from cache
+
+    def test_endpoint_returns_the_place(self):
+        with patch("requests.get", side_effect=_fake_http(US_AMARILLO)):
+            resp = APIClient().get("/api/geocode/reverse/", {"lat": 35.22, "lng": -101.83})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["label"], US_AMARILLO["display_name"])
+
+    def test_endpoint_flags_locations_outside_the_us(self):
+        mexico = {"display_name": "Tijuana, Mexico", "address": {"country_code": "mx"}}
+        with patch("requests.get", side_effect=_fake_http(mexico)):
+            resp = APIClient().get("/api/geocode/reverse/", {"lat": 32.5, "lng": -117.0})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()["code"], "outside_supported_area")
+
+    def test_endpoint_requires_numeric_coordinates(self):
+        client = APIClient()
+        self.assertEqual(client.get("/api/geocode/reverse/").status_code, 400)
+        self.assertEqual(client.get("/api/geocode/reverse/", {"lat": "x", "lng": "y"}).status_code, 400)
